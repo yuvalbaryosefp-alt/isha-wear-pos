@@ -460,13 +460,16 @@ def pagina_principal(
 
 
 @app.get("/inventario/exportar.csv", dependencies=[Depends(requiere_admin)])
-def exportar_inventario():
+def exportar_inventario(sucursal_id: int | None = None):
     """Descarga el catálogo activo con su stock por sucursal en un CSV, para
-    el contador o para análisis fuera del sistema."""
+    el contador o para análisis fuera del sistema. Con sucursal_id, solo esa
+    sucursal (columna y prendas que tienen stock ahí)."""
     with engine.connect() as conn:
         sucursales = conn.execute(text(
             "SELECT id, nombre FROM sucursales WHERE activa = TRUE ORDER BY id"
         )).mappings().all()
+        if sucursal_id is not None:
+            sucursales = [s for s in sucursales if s["id"] == sucursal_id]
         productos = conn.execute(text(
             "SELECT id, sku, titulo, categoria, precio, precio_mayoreo, costo "
             "FROM productos WHERE activo = TRUE ORDER BY sku"
@@ -484,6 +487,8 @@ def exportar_inventario():
         + [s["nombre"] for s in sucursales]
     )
     for p in productos:
+        if sucursal_id is not None and not any(stock_map.get((p["id"], s["id"]), 0) > 0 for s in sucursales):
+            continue
         writer.writerow([
             p["sku"], p["titulo"], p["categoria"] or "",
             p["precio"] if p["precio"] is not None else "",
@@ -495,7 +500,9 @@ def exportar_inventario():
     return Response(
         content="﻿" + buffer.getvalue(),
         media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": "attachment; filename=inventario.csv"},
+        headers={"Content-Disposition": "attachment; filename=inventario"
+                  + (f"_{sucursales[0]['nombre'].replace(' ', '_')}" if sucursal_id is not None and sucursales else "")
+                  + ".csv"},
     )
 
 

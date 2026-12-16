@@ -344,7 +344,7 @@
     <button type="submit" form="form-etiquetas" style="margin:0 0 0 10px; padding:6px 14px; font-size:13px">
       🏷️ Imprimir etiquetas
     </button>
-    <a href="/inventario/exportar.csv"
+    <a href="/inventario/exportar.csv" id="link-csv-inventario"
        style="display:inline-block; margin:0 0 0 6px; padding:6px 14px; font-size:13px; background:none;
               color:var(--charcoal); border:1px solid var(--borde); border-radius:8px; text-decoration:none">
       ⬇️ Descargar CSV
@@ -355,6 +355,26 @@
        a él vía el atributo form="form-etiquetas" (mismo patrón que la nota de
        pedido en /ventas), para no anidar un <form> dentro del de "Eliminar". #}
     <form id="form-etiquetas" method="get" action="/productos/etiquetas"></form>
+    <div id="selector-sucursal" style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:12px" role="group" aria-label="Ver inventario de">
+      <button type="button" class="btn-sm sel-suc on" data-suc="">Todas</button>
+      {% for s in sucursales %}
+        <button type="button" class="btn-sm sel-suc" data-suc="{{ loop.index0 }}" data-id="{{ s.id }}">{{ s.nombre }}</button>
+      {% endfor %}
+      <label class="opcion-check" style="margin:0 0 0 10px; display:flex; align-items:center; gap:6px; font-weight:400">
+        <input type="checkbox" id="solo-con-stock" style="width:auto"> Solo prendas con stock en esa sucursal
+      </label>
+    </div>
+    <style>
+      .sel-suc { background:#fff; color:var(--charcoal); border:1px solid var(--borde); font-weight:600; padding:8px 18px; }
+      .sel-suc.on { background:var(--charcoal); color:#fff; border-color:var(--charcoal); }
+    </style>
+    <div id="resumen-sucursal" style="display:none; gap:14px; flex-wrap:wrap; margin-bottom:12px">
+      <div class="tarjeta" style="padding:12px 18px"><div style="font-size:22px; font-weight:700" id="rs-piezas">0</div><div style="font-size:12px; color:#777">Piezas en <span class="rs-nombre"></span></div></div>
+      <div class="tarjeta" style="padding:12px 18px"><div style="font-size:22px; font-weight:700" id="rs-modelos">0</div><div style="font-size:12px; color:#777">Prendas distintas con stock</div></div>
+      <div class="tarjeta" style="padding:12px 18px"><div style="font-size:22px; font-weight:700" id="rs-costo">$0</div><div style="font-size:12px; color:#777">Valor a costo</div></div>
+      <div class="tarjeta" style="padding:12px 18px"><div style="font-size:22px; font-weight:700" id="rs-venta">$0</div><div style="font-size:12px; color:#777">Valor a precio menudeo</div></div>
+      <div style="font-size:12px; color:#777; align-self:center">Calculado sobre las prendas que se muestran abajo.</div>
+    </div>
     <div style="margin-bottom:10px">
       <input type="text" id="buscar_sku_inventario" placeholder="Buscar por SKU o nombre..." autocomplete="off"
              style="max-width:260px">
@@ -374,14 +394,14 @@
           <th>Margen menudeo</th>
           <th>Margen mayoreo</th>
           {% for s in sucursales %}
-            <th>{{ s.nombre }}</th>
+            <th class="col-suc" data-suc="{{ loop.index0 }}">{{ s.nombre }}</th>
           {% endfor %}
           <th></th>
         </tr>
       </thead>
       <tbody>
         {% for f in filas %}
-          <tr>
+          <tr data-stock="{{ f.cantidades|join(',') }}" data-costo="{{ f.costo if f.costo is not none else 0 }}" data-precio="{{ f.precio if f.precio is not none else 0 }}">
             <td><input type="checkbox" name="id" value="{{ f.id }}" form="form-etiquetas"></td>
             <td>
               {% if f.tiene_foto %}
@@ -401,7 +421,7 @@
             <td class="num">{{ celda_margen(f.margen) }}</td>
             <td class="num">{{ celda_margen(f.margen_mayoreo) }}</td>
             {% for cantidad in f.cantidades %}
-              <td class="num">{{ cantidad }}</td>
+              <td class="num col-suc" data-suc="{{ loop.index0 }}">{{ cantidad }}</td>
             {% endfor %}
             <td>
               <a href="/productos/{{ f.id }}/historial">Historial</a>
@@ -425,25 +445,69 @@
       // Filtra en vivo las filas de la tabla de inventario por SKU O por
       // nombre (coincidencia parcial, sin distinguir mayúsculas/minúsculas)
       // — el catálogo real ya tiene demasiadas prendas para buscar a ojo.
+      // También filtra por sucursal: "Todas" muestra las dos columnas de stock;
+      // elegir una sucursal oculta la otra, deja solo lo que hay ahí (opcional)
+      // y muestra sus totales. La elección se recuerda al volver a la página.
       (function () {
         var buscador = document.getElementById('buscar_sku_inventario');
         var contador = document.getElementById('buscar_sku_contador');
         var filas = document.querySelectorAll('#tabla-inventario tbody tr');
+        var botones = document.querySelectorAll('.sel-suc');
+        var soloStock = document.getElementById('solo-con-stock');
+        var resumen = document.getElementById('resumen-sucursal');
+        var linkCsv = document.getElementById('link-csv-inventario');
+        var suc = '';   // '' = todas; si no, índice de la sucursal
+
+        function dinero(n) { return '$' + Math.round(n).toLocaleString('es-MX'); }
 
         function filtrar() {
           var texto = buscador.value.trim().toUpperCase();
-          var visibles = 0;
+          var visibles = 0, piezas = 0, modelos = 0, costo = 0, venta = 0;
           filas.forEach(function (tr) {
             var producto = tr.querySelector('td:nth-child(3)').textContent.trim().toUpperCase();
             var sku = tr.querySelector('td:nth-child(4)').textContent.trim().toUpperCase();
             var coincide = !texto || sku.indexOf(texto) !== -1 || producto.indexOf(texto) !== -1;
+            var cant = tr.dataset.stock.split(',').map(Number);
+            if (suc !== '' && soloStock.checked && !(cant[+suc] > 0)) coincide = false;
             tr.style.display = coincide ? '' : 'none';
-            if (coincide) visibles++;
+            if (coincide) {
+              visibles++;
+              if (suc !== '' && cant[+suc] > 0) {
+                piezas += cant[+suc]; modelos++;
+                costo += cant[+suc] * parseFloat(tr.dataset.costo);
+                venta += cant[+suc] * parseFloat(tr.dataset.precio);
+              }
+            }
           });
-          contador.textContent = texto ? (visibles + ' de ' + filas.length + ' prendas') : '';
+          contador.textContent = (texto || (suc !== '' && soloStock.checked)) ? (visibles + ' de ' + filas.length + ' prendas') : '';
+          resumen.style.display = suc === '' ? 'none' : 'flex';
+          document.getElementById('rs-piezas').textContent = piezas.toLocaleString('es-MX');
+          document.getElementById('rs-modelos').textContent = modelos.toLocaleString('es-MX');
+          document.getElementById('rs-costo').textContent = dinero(costo);
+          document.getElementById('rs-venta').textContent = dinero(venta);
         }
 
+        function elegir(valor) {
+          suc = valor;
+          botones.forEach(function (b) { b.classList.toggle('on', b.dataset.suc === valor); });
+          document.querySelectorAll('.col-suc').forEach(function (el) {
+            el.style.display = (valor === '' || el.dataset.suc === valor) ? '' : 'none';
+          });
+          var activo = document.querySelector('.sel-suc.on');
+          document.querySelectorAll('.rs-nombre').forEach(function (e) { e.textContent = activo ? activo.textContent : ''; });
+          linkCsv.href = '/inventario/exportar.csv' + (valor === '' ? '' : '?sucursal_id=' + activo.dataset.id);
+          try { localStorage.setItem('inv_sucursal', valor); } catch (e) {}
+          filtrar();
+        }
+
+        botones.forEach(function (b) { b.addEventListener('click', function () { elegir(b.dataset.suc); }); });
+        soloStock.addEventListener('change', filtrar);
         buscador.addEventListener('input', filtrar);
+
+        var guardada = '';
+        try { guardada = localStorage.getItem('inv_sucursal') || ''; } catch (e) {}
+        if (guardada !== '' && !document.querySelector('.sel-suc[data-suc="' + guardada + '"]')) guardada = '';
+        elegir(guardada);
       })();
     </script>
   {% else %}
