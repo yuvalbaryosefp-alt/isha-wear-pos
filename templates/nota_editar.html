@@ -32,7 +32,9 @@
             <th>Quitar</th>
             <th>Producto</th>
             <th>Cantidad</th>
-            <th>Precio unit.</th>
+            <th>Precio sin desc.</th>
+            <th>Descuento %</th>
+            <th>Precio final</th>
             <th>Subtotal</th>
           </tr>
         </thead>
@@ -48,11 +50,13 @@
                   </span>
                 </td>
                 <td class="num">{{ l.cantidad }}</td>
+                <td class="num">${{ "%.2f"|format(l.precio_base) }}</td>
+                <td class="num">{{ l.descuento ~ "%" if l.descuento else "—" }}</td>
                 <td class="num">${{ "%.2f"|format(l.precio) }}</td>
                 <td class="num">${{ "%.2f"|format(l.precio * l.cantidad) }}</td>
               </tr>
             {% else %}
-              <tr data-linea="{{ l.id }}">
+              <tr data-linea="{{ l.id }}" data-base="{{ l.precio_base }}" data-desc="{{ l.descuento or 0 }}" data-final="{{ l.precio }}">
                 <td>
                   <input type="hidden" name="linea_id" value="{{ l.id }}">
                   <input type="checkbox" name="quitar" value="{{ l.id }}" class="chk-quitar" style="width:auto"
@@ -60,7 +64,9 @@
                 </td>
                 <td class="col-ancha"><span style="color:var(--texto-tenue); font-size:12px">{{ l.sku }}</span> {{ l.titulo }}</td>
                 <td><input type="number" name="cantidad" min="1" value="{{ l.cantidad }}" class="inp-cant" style="width:80px"></td>
-                <td><input type="text" name="precio" value="{{ l.precio }}" class="inp-precio" inputmode="numeric" style="width:100px"></td>
+                <td><input type="text" name="precio" value="{{ l.precio_base }}" class="inp-precio" inputmode="numeric" style="width:100px"></td>
+                <td><input type="number" name="descuento" value="{{ l.descuento }}" min="0" max="100" step="0.01" placeholder="0" class="inp-desc" style="width:90px"></td>
+                <td class="num final">${{ "%.2f"|format(l.precio) }}</td>
                 <td class="num subtotal">${{ "%.2f"|format(l.precio * l.cantidad) }}</td>
               </tr>
             {% endif %}
@@ -69,7 +75,7 @@
       </table>
     </div>
     <p class="nota">
-      Cambia la cantidad o el precio directo en la casilla. Marca "Quitar" para sacar una prenda de la nota
+      Cambia la cantidad, el precio o el descuento directo en la casilla. Marca "Quitar" para sacar una prenda de la nota
       (su stock regresa al inventario). Las prendas ya devueltas no se pueden editar aquí.
     </p>
 
@@ -77,7 +83,7 @@
     <div class="tabla-scroll">
       <table>
         <thead>
-          <tr><th>SKU o nombre</th><th>Tipo de precio</th><th>Cantidad</th><th>Precio unit.</th><th>Subtotal</th><th></th></tr>
+          <tr><th>SKU o nombre</th><th>Tipo de precio</th><th>Cantidad</th><th>Precio sin desc.</th><th>Descuento %</th><th>Precio final</th><th>Subtotal</th><th></th></tr>
         </thead>
         <tbody id="filas-nuevas"></tbody>
       </table>
@@ -134,13 +140,22 @@
       return '$' + n.toLocaleString('es-MX', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
     }
 
+    function conDescuento(base, desc) {
+      return Math.floor(base * (1 - desc / 100) + 0.5 + 1e-9);
+    }
+
     function recalcular() {
       var total = 0;
       document.querySelectorAll('#tabla-lineas tbody tr').forEach(function (tr) {
         if (tr.dataset.fija) { total += parseFloat(tr.dataset.subtotal) || 0; return; }
         var quitada = tr.querySelector('.chk-quitar').checked;
         var cant = parseInt(tr.querySelector('.inp-cant').value, 10);
-        var precio = parseFloat(tr.querySelector('.inp-precio').value);
+        var base = parseFloat(tr.querySelector('.inp-precio').value);
+        var desc = parseFloat(tr.querySelector('.inp-desc').value) || 0;
+        // Sin cambios en precio ni descuento, se respeta el precio ya cobrado.
+        var igual = Math.round(base) === parseFloat(tr.dataset.base) && Math.abs(desc - parseFloat(tr.dataset.desc)) < 0.005;
+        var precio = igual ? parseFloat(tr.dataset.final) : conDescuento(Math.round(base), desc);
+        tr.querySelector('.final').textContent = isNaN(precio) ? '—' : dinero(precio);
         var sub = (isNaN(cant) || isNaN(precio)) ? 0 : cant * precio;
         tr.querySelector('.subtotal').textContent = dinero(sub);
         tr.style.opacity = quitada ? '.4' : '';
@@ -149,7 +164,9 @@
       });
       document.querySelectorAll('#filas-nuevas tr').forEach(function (tr) {
         var cant = parseInt(tr.querySelector('.n-cant').value, 10);
-        var precio = parseFloat(tr.querySelector('.n-precio').value);
+        var base = parseFloat(tr.querySelector('.n-precio').value);
+        var precio = conDescuento(Math.round(base), parseFloat(tr.querySelector('.n-desc').value) || 0);
+        tr.querySelector('.final').textContent = isNaN(precio) ? '—' : dinero(precio);
         var sub = (isNaN(cant) || isNaN(precio) || !tr.querySelector('.n-id').value) ? 0 : cant * precio;
         tr.querySelector('.subtotal').textContent = dinero(sub);
         total += sub;
@@ -171,6 +188,8 @@
         '<td><select name="nuevo_tipo" class="n-tipo" style="width:auto"><option value="menudeo">Menudeo</option><option value="mayoreo">Mayoreo</option></select></td>' +
         '<td><input type="number" name="nuevo_cantidad" min="1" value="1" class="n-cant" style="width:80px"></td>' +
         '<td><input type="text" name="nuevo_precio" class="n-precio" inputmode="numeric" style="width:100px"></td>' +
+        '<td><input type="number" name="nuevo_descuento" class="n-desc" min="0" max="100" step="0.01" placeholder="0" style="width:90px"></td>' +
+        '<td class="num final">—</td>' +
         '<td class="num subtotal">$0.00</td>' +
         '<td><button type="button" class="btn-sm btn-peligro" style="margin:0" onclick="this.closest(\'tr\').remove(); recalcular();">✕</button></td>';
       document.getElementById('filas-nuevas').appendChild(tr);
@@ -191,11 +210,11 @@
       sku.addEventListener('input', resolver);
       sku.addEventListener('change', resolver);
       tipo.addEventListener('change', resolver);
-      [cant, precio].forEach(function (el) { el.addEventListener('input', recalcular); });
+      [cant, precio, tr.querySelector('.n-desc')].forEach(function (el) { el.addEventListener('input', recalcular); });
       sku.focus();
     }
 
-    document.querySelectorAll('.chk-quitar, .inp-cant, .inp-precio').forEach(function (el) {
+    document.querySelectorAll('.chk-quitar, .inp-cant, .inp-precio, .inp-desc').forEach(function (el) {
       el.addEventListener('input', recalcular);
       el.addEventListener('change', recalcular);
     });

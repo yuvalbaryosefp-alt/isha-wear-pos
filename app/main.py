@@ -1130,6 +1130,25 @@ def _lineas_de_nota(conn, venta_id: int):
     ), {"c": clave}).mappings().all()
 
 
+def con_descuento(precio_base: float, descuento: float) -> float:
+    """Precio final en pesos enteros, redondeando .5 hacia arriba (igual que
+    la vista previa de la pantalla de edición)."""
+    return float(int(precio_base * (1 - descuento / 100) + 0.5 + 1e-9))
+
+
+def precio_sin_descuento(linea) -> float:
+    """El precio antes del descuento. En la base solo se guarda el precio ya
+    rebajado y el porcentaje, así que se calcula al revés (con 100% no se
+    puede, y se devuelve 0)."""
+    final = float(linea["precio_unitario"])
+    d = float(linea["descuento_pct"] or 0)
+    if d <= 0:
+        return float(round(final))
+    if d >= 100:
+        return 0.0
+    return float(round(final / (1 - d / 100)))
+
+
 @app.get("/notas/editar", dependencies=[Depends(requiere_admin)])
 def editar_nota_form(request: Request, id: int, error: str | None = None, identidad: Identidad = Depends(requiere_login)):
     """Pantalla para editar una nota ya hecha: quitar prendas, cambiar
@@ -1157,6 +1176,8 @@ def editar_nota_form(request: Request, id: int, error: str | None = None, identi
         "lineas": [{
             "id": l["id"], "sku": l["sku"], "titulo": l["titulo"], "cantidad": l["cantidad"],
             "precio": round(float(l["precio_unitario"])), "devolucion_tipo": l["devolucion_tipo"],
+            "precio_base": round(precio_sin_descuento(l)),
+            "descuento": formato_pct(l["descuento_pct"]) if l["descuento_pct"] else "",
             "producto_id": l["producto_id"],
         } for l in lineas],
         "numero_nota": base["numero_nota"], "numero_ticket": base["numero_ticket"],
@@ -1176,11 +1197,13 @@ def guardar_edicion_nota(
     linea_id: list[int] = Form(default=[]),
     cantidad: list[str] = Form(default=[]),
     precio: list[str] = Form(default=[]),
+    descuento: list[str] = Form(default=[]),
     quitar: list[int] = Form(default=[]),
     nuevo_producto_id: list[str] = Form(default=[]),
     nuevo_tipo: list[str] = Form(default=[]),
     nuevo_cantidad: list[str] = Form(default=[]),
     nuevo_precio: list[str] = Form(default=[]),
+    nuevo_descuento: list[str] = Form(default=[]),
 ):
     """Guarda los cambios de una nota: quita prendas (repone su stock),
     cambia cantidades y precios (ajusta el stock por la diferencia) y agrega
@@ -1190,10 +1213,10 @@ def guardar_edicion_nota(
     def volver(msg):
         return RedirectResponse(f"/notas/editar?id={venta_ref}&error={msg}", status_code=303)
 
-    if not (len(linea_id) == len(cantidad) == len(precio)):
+    if not (len(linea_id) == len(cantidad) == len(precio) == len(descuento)):
         return volver("Datos incompletos, intenta de nuevo.")
     n_nuevas = len(nuevo_producto_id)
-    if not (len(nuevo_tipo) == len(nuevo_cantidad) == len(nuevo_precio) == n_nuevas):
+    if not (len(nuevo_tipo) == len(nuevo_cantidad) == len(nuevo_precio) == len(nuevo_descuento) == n_nuevas):
         return volver("Datos incompletos en las prendas nuevas.")
 
     with engine.begin() as conn:
@@ -1207,8 +1230,8 @@ def guardar_edicion_nota(
         quitar_set = {q for q in quitar if q in editables}
 
         # --- 1) Validar y armar la lista de cambios (sin escribir nada). ---
-        ediciones = []   # (línea, cantidad_nueva, precio_nuevo)
-        for lid, cant_txt, precio_txt in zip(linea_id, cantidad, precio):
+        ediciones = []   # (línea, cantidad_nueva, precio_final, descuento)
+        for lid, cant_txt, precio_txt, desc_txt in zip(linea_id, cantidad, precio, descuento):
             if lid not in por_id:
                 return volver("Una de las prendas no pertenece a esta nota.")
             if lid not in editables or lid in quitar_set:
@@ -1222,10 +1245,20 @@ def guardar_edicion_nota(
             p = parsear_dinero(precio_txt)
             if p is None or p < 0:
                 return volver(f"Precio inválido en {por_id[lid]['sku']}.")
-            ediciones.append((por_id[lid], cant, float(round(p))))
+            d = parsear_dinero(desc_txt) or 0.0
+            if not 0 <= d <= 100 or (desc_txt.strip() and parsear_dinero(desc_txt) is None):
+                return volver(f"Descuento inválido en {por_id[lid]['sku']} (debe ser de 0 a 100).")
+            l = por_id[lid]
+            sin_cambios = (round(p) == round(precio_sin_descuento(l))
+                           and abs(d - float(l["descuento_pct"] or 0)) < 0.005)
+            # Si no se tocó ni precio ni descuento, se respeta lo guardado tal
+            # cual (recalcularlo podría moverlo $1 por redondeo).
+            final = float(l["precio_unitario"]) if sin_cambios else con_descuento(round(p), d)
+            ediciones.append((l, cant, final, d))
 
         nuevas = []      # dicts listos para insertar
-        for prod_txt, tipo, cant_txt, precio_txt in zip(nuevo_producto_id, nuevo_tipo, nuevo_cantidad, nuevo_precio):
+        for prod_txt, tipo, cant_txt, precio_txt, desc_txt in zip(
+                nuevo_producto_id, nuevo_tipo, nuevo_cantidad, nuevo_precio, nuevo_descuento):
             if not prod_txt.strip():
                 continue
             tipo = tipo.strip()
@@ -1243,10 +1276,14 @@ def guardar_edicion_nota(
             if producto is None:
                 return volver("Una prenda nueva no existe o está eliminada.")
             pn = parsear_dinero(precio_txt)
-            precio_final = resolver_precio_venta(producto, tipo, pn, None)
-            if precio_final is None:
+            d = parsear_dinero(desc_txt) or 0.0
+            if not 0 <= d <= 100 or (desc_txt.strip() and parsear_dinero(desc_txt) is None):
+                return volver(f"Descuento inválido en {producto['sku']} (debe ser de 0 a 100).")
+            precio_base = resolver_precio_venta(producto, tipo, pn, None)
+            if precio_base is None:
                 return volver(f"Falta el precio de {producto['sku']}.")
-            nuevas.append({"producto": producto, "tipo": tipo, "cantidad": cant, "precio": float(round(precio_final))})
+            nuevas.append({"producto": producto, "tipo": tipo, "cantidad": cant,
+                           "precio": con_descuento(round(precio_base), d), "descuento": d or None})
 
         quedan = [l for l in lineas if l["id"] not in quitar_set]
         if not quedan and not nuevas:
@@ -1257,7 +1294,7 @@ def guardar_edicion_nota(
         for lid in quitar_set:
             l = por_id[lid]
             delta_stock[l["producto_id"]] = delta_stock.get(l["producto_id"], 0) - l["cantidad"]
-        for l, cant, _p in ediciones:
+        for l, cant, _p, _d in ediciones:
             delta_stock[l["producto_id"]] = delta_stock.get(l["producto_id"], 0) + (cant - l["cantidad"])
         for nv in nuevas:
             pid = nv["producto"]["id"]
@@ -1290,17 +1327,15 @@ def guardar_edicion_nota(
             ), {"p": l["producto_id"], "s": sucursal_id, "d": l["cantidad"],
                 "m": f"venta #{lid} quitada de la {etiqueta} editada (stock repuesto)"})
             conn.execute(text("DELETE FROM ventas WHERE id = :i"), {"i": lid})
-        for l, cant, p in ediciones:
+        for l, cant, p, d in ediciones:
             if cant != l["cantidad"]:
                 conn.execute(text(
                     "INSERT INTO movimientos (producto_id, sucursal_id, tipo, delta, motivo) VALUES (:p, :s, 'ajuste', :d, :m)"
                 ), {"p": l["producto_id"], "s": sucursal_id, "d": l["cantidad"] - cant,
                     "m": f"venta #{l['id']} de la {etiqueta} editada: cantidad {l['cantidad']} -> {cant}"})
-            cambio_precio = abs(p - float(l["precio_unitario"])) > 0.001
             conn.execute(text(
-                "UPDATE ventas SET cantidad = :c, precio_unitario = :p, "
-                "       descuento_pct = CASE WHEN :cp THEN NULL ELSE descuento_pct END WHERE id = :i"
-            ), {"c": cant, "p": p, "cp": cambio_precio, "i": l["id"]})
+                "UPDATE ventas SET cantidad = :c, precio_unitario = :p, descuento_pct = :d WHERE id = :i"
+            ), {"c": cant, "p": p, "d": d or None, "i": l["id"]})
 
         # Una venta individual vieja sin pedido_id se agrupa con sus prendas nuevas.
         pedido_nota = base["pedido_id"]
@@ -1318,11 +1353,12 @@ def guardar_edicion_nota(
             nuevas_ids.append(conn.execute(text(
                 "INSERT INTO ventas (producto_id, sucursal_id, canal, tipo_precio, cantidad, precio_unitario, "
                 " costo_unitario, cliente_id, vendedora_id, descuento_pct, pedido_id, numero_nota, numero_ticket, apartado, creada_en) "
-                "VALUES (:p, :s, :canal, :tipo, :cant, :precio, :costo, :cliente, :vendedora, NULL, :pedido, :nn, :nt, :apartado, :fecha) "
+                "VALUES (:p, :s, :canal, :tipo, :cant, :precio, :costo, :cliente, :vendedora, :descuento, :pedido, :nn, :nt, :apartado, :fecha) "
                 "RETURNING id"
             ), {
                 "p": pr["id"], "s": sucursal_id, "canal": base["canal"], "tipo": nv["tipo"], "cant": nv["cantidad"],
                 "precio": nv["precio"], "costo": pr["costo"], "cliente": base["cliente_id"], "vendedora": base["vendedora_id"],
+                "descuento": nv["descuento"],
                 "pedido": pedido_nota, "nn": base["numero_nota"], "nt": base["numero_ticket"],
                 "apartado": base["apartado"], "fecha": base["creada_en"],
             }).scalar_one())
@@ -1335,7 +1371,7 @@ def guardar_edicion_nota(
                 ), {"p": pid, "s": sucursal_id, "d": delta})
 
         # --- 5) Reacomodar los pagos entre las prendas editables que quedan. ---
-        nueva_cant = {l["id"]: (c, p) for (l, c, p) in ediciones}
+        nueva_cant = {l["id"]: (c, p) for (l, c, p, _d) in ediciones}
         destino = [(lid, round(nueva_cant[lid][0] * nueva_cant[lid][1], 2))
                    for lid in sorted(editables) if lid not in quitar_set and lid in nueva_cant]
         for nv, nid in zip(nuevas, nuevas_ids):
