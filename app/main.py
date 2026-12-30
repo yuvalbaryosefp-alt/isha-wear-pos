@@ -1123,7 +1123,8 @@ def _lineas_de_nota(conn, venta_id: int):
     return conn.execute(text(
         "SELECT v.id, v.producto_id, v.sucursal_id, v.cantidad, v.precio_unitario, v.descuento_pct, "
         "       v.tipo_precio, v.canal, v.cliente_id, v.vendedora_id, v.pedido_id, v.numero_nota, "
-        "       v.numero_ticket, v.apartado, v.creada_en, p.sku, p.titulo, d.tipo AS devolucion_tipo "
+        "       v.numero_ticket, v.apartado, v.creada_en, p.sku, p.titulo, d.tipo AS devolucion_tipo, "
+        "       CASE WHEN v.tipo_precio = 'mayoreo' THEN p.precio_mayoreo ELSE p.precio END AS precio_lista "
         "FROM ventas v JOIN productos p ON p.id = v.producto_id "
         "LEFT JOIN devoluciones d ON d.venta_id = v.id "
         "WHERE COALESCE(v.pedido_id, 'v' || v.id::text) = :c ORDER BY v.id"
@@ -1138,12 +1139,16 @@ def con_descuento(precio_base: float, descuento: float) -> float:
 
 def precio_sin_descuento(linea) -> float:
     """El precio antes del descuento. En la base solo se guarda el precio ya
-    rebajado y el porcentaje, así que se calcula al revés (con 100% no se
-    puede, y se devuelve 0)."""
+    rebajado y el porcentaje: si el precio de lista del producto da justo lo
+    cobrado, es ese; si no (se capturó otro precio a mano), se calcula al
+    revés (con 100% no se puede, y se devuelve 0)."""
     final = float(linea["precio_unitario"])
     d = float(linea["descuento_pct"] or 0)
     if d <= 0:
         return float(round(final))
+    lista = linea.get("precio_lista")
+    if lista is not None and abs(float(lista) * (1 - d / 100) - final) <= 0.5 + 1e-9:
+        return float(round(float(lista)))
     if d >= 100:
         return 0.0
     return float(round(final / (1 - d / 100)))
@@ -1572,7 +1577,8 @@ def nota_pedido(
     with engine.connect() as conn:
         filas = conn.execute(ids_stmt(
             "SELECT v.id, p.titulo, p.sku, v.cantidad, v.precio_unitario, c.nombre AS clienta, "
-            "       v.numero_nota, v.numero_ticket, v.descuento_pct, s.nombre AS sucursal, ve.nombre AS vendedora "
+            "       v.numero_nota, v.numero_ticket, v.descuento_pct, s.nombre AS sucursal, ve.nombre AS vendedora, "
+            "       CASE WHEN v.tipo_precio = 'mayoreo' THEN p.precio_mayoreo ELSE p.precio END AS precio_lista "
             "FROM ventas v "
             "JOIN productos p ON p.id = v.producto_id "
             "JOIN sucursales s ON s.id = v.sucursal_id "
@@ -1623,6 +1629,7 @@ def nota_pedido(
             "titulo": f["titulo"], "sku": f["sku"],
             "cantidad": f["cantidad"], "precio_unitario": float(f["precio_unitario"]),
             "subtotal": subtotal,
+            "precio_normal": precio_sin_descuento(f),
             "descuento_pct": float(f["descuento_pct"]) if f["descuento_pct"] else None,
             "descuento_txt": formato_pct(f["descuento_pct"]) if f["descuento_pct"] else None,
         })
@@ -2461,6 +2468,7 @@ def ver_clienta(request: Request, cliente_id: int, error: str | None = None, ok:
             "SELECT v.id, v.creada_en, v.pedido_id, v.numero_nota, v.numero_ticket, p.titulo, p.sku, "
             "       v.cantidad, v.precio_unitario, s.nombre AS sucursal, "
             "       v.canal, v.tipo_precio, v.descuento_pct, d.tipo AS devolucion_tipo, "
+            "       CASE WHEN v.tipo_precio = 'mayoreo' THEN p.precio_mayoreo ELSE p.precio END AS precio_lista, "
             "       COALESCE((SELECT SUM(monto) FROM pagos WHERE venta_id = v.id), 0) AS pagado_venta "
             "FROM ventas v "
             "JOIN productos p ON p.id = v.producto_id "
@@ -2514,6 +2522,7 @@ def ver_clienta(request: Request, cliente_id: int, error: str | None = None, ok:
             "id": c["id"], "titulo": c["titulo"], "sku": c["sku"], "cantidad": c["cantidad"],
             "precio_unitario": float(c["precio_unitario"]), "subtotal": subtotal,
             "devolucion_tipo": c["devolucion_tipo"],
+            "precio_normal": precio_sin_descuento(c),
             "descuento_pct": float(c["descuento_pct"]) if c["descuento_pct"] else None,
             "descuento_txt": formato_pct(c["descuento_pct"]) if c["descuento_pct"] else None,
         })

@@ -161,7 +161,6 @@
                   </td>
                   <td>
                     <span style="color:var(--texto-tenue); font-size:12px">{{ it.sku }}</span> {{ it.titulo }}
-                    {% if it.descuento_txt %}<span style="color:var(--rojo); font-size:12px; white-space:nowrap">(-{{ it.descuento_txt }}% desc.)</span>{% endif %}
                     {% if it.devolucion_tipo %}
                       <span class="badge" style="background:var(--ambar-suave); color:var(--ambar)">
                         {{ "Devuelta" if it.devolucion_tipo == "devolucion" else "Cambio" }}
@@ -169,7 +168,7 @@
                     {% endif %}
                   </td>
                   <td class="num">{{ it.cantidad }}</td>
-                  <td class="num">${{ "%.2f"|format(it.precio_unitario) }}</td>
+                  <td class="num">${{ "%.2f"|format(it.precio_normal) }}{% if it.descuento_txt %} <span style="color:var(--rojo); font-size:12px; white-space:nowrap">(-{{ it.descuento_txt }}% desc.)</span>{% endif %}</td>
                   <td class="num">${{ "%.2f"|format(it.subtotal) }}</td>
                 </tr>
               {% endfor %}
